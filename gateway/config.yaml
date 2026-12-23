@@ -1,0 +1,13 @@
+model_list:
+  - model_name: ticket-classification
+    litellm_params:
+      model: openai/gpt-fake-large
+      api_base: http://provider-fake:8090/openai/v1
+      api_key: os.environ/FAKE_OPENAI_KEY
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  allowed_routes: ["/v1/chat/completions"]
+
+litellm_settings:
+  telemetry: false
