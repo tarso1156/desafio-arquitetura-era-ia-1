@@ -10,7 +10,7 @@ ORDER_FORMAT = re.compile(r"^#\d{6}$")
 
 
 def extract(ticket: TicketInput, gateway: CompletionGateway) -> OrderData:
-    text = gateway.complete("order-extraction", f"TASK: extract\n{ticket.text}")
+    text = gateway.complete("order-extraction", f"TASK: extract\n{ticket.text}", timeout=14)
     data = json.loads(text)
     order_number = data.get("order_number")
     if order_number is not None and not ORDER_FORMAT.match(order_number):

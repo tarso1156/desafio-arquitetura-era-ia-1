@@ -2,7 +2,7 @@
 
 ## Visão geral
 
-O helpdesk classifica tickets, sugere respostas, extrai dados de pedidos e gera relatórios de temas. As quatro operações pedem capacidades lógicas ao LiteLLM Proxy. O gateway traduz as chamadas para os provedores, controla o uso por chave virtual e registra o gasto por token.
+O helpdesk classifica tickets e extrai dados de pedidos de forma síncrona, envia sugestões por streaming e entrega relatórios de temas de forma assíncrona. As quatro operações pedem capacidades lógicas ao LiteLLM Proxy. O gateway encaminha as chamadas aos provedores, controla o uso por chave virtual e registra o gasto por token.
 
 Quando um destino falha, o gateway tenta um modelo `large` equivalente no outro provedor. Se os dois falharem, classificação, sugestão e relatório podem usar um `mini`. A extração devolve `503` para evitar que um número de pedido incorreto acione uma troca automática.
 
@@ -135,17 +135,17 @@ docker compose up -d --build --wait
 curl -fsS http://localhost:8000/health
 ```
 
-O Compose inicia o gateway e o PostgreSQL e provisiona a chave virtual antes de subir a aplicação. Os comandos do diagnóstico usam `curl` e `jq`. Com o Compose em execução e o simulador em modo normal, rode a suíte de caracterização da v1 com Python 3, na raiz do repositório.
+O Compose inicia o gateway e o PostgreSQL e provisiona a chave virtual antes de subir a aplicação. Os comandos do diagnóstico usam `curl` e `jq`. Com o Compose em execução, o simulador em modo normal e sem chamadas concorrentes, execute a suíte da versão atual com Python 3, na raiz do repositório.
 
 ```bash
 python3 -m unittest discover -s tests/characterization -v
 ```
 
-A suíte usa a biblioteca padrão do Python. Ela compara o status HTTP e o JSON completo de oito respostas pela borda em `localhost:8000`, com um caso de sucesso e um erro de entrada por feature.
+A suíte usa a biblioteca padrão do Python. Ela compara as respostas pela borda em `localhost:8000`, incluindo os erros de entrada, o texto integral reconstruído do SSE e o JSON final do relatório. Também exercita o mês de 5.000 tickets e os cenários de indisponibilidade e interrupção do stream. As tags `v1-coupled` e `v2-decoupled` preservam a suíte original de oito casos.
 
 ### Medir o acoplamento
 
-Para reproduzir as medições, rode o script desta branch sobre um checkout de cada tag.
+Para reproduzir as medições, rode o script desta branch sobre um checkout de cada tag e sobre a versão atual da aplicação.
 
 ```bash
 metricas_venv=$(mktemp -d)
@@ -158,6 +158,7 @@ for versao in v1-coupled v2-decoupled; do
   "$metricas_venv/bin/python" metrics/measure.py "$checkout/app/helpdesk" "$versao"
   git worktree remove "$checkout"
 done
+"$metricas_venv/bin/python" metrics/measure.py app/helpdesk main
 ```
 
 O script recebe o caminho de `app/helpdesk/` e o nome da medição. Ele grava o CSV e o gráfico SVG em `metrics/results/`. A análise é estática e roda sem subir o helpdesk.
@@ -174,7 +175,7 @@ A [medição da v1](metrics/results/v1-coupled.csv) encontrou nove componentes, 
 
 Na [medição da v2](metrics/results/v2-decoupled.csv), `config` e `llm` deram lugar à configuração do gateway, à porta `CompletionGateway` (`A = 1,00`, `D = 0,00`) e ao [cliente HTTP](app/helpdesk/gateway_client.py) (`Ca = 1`, `I = 0,50`). Somente `main` importa esse cliente. As quatro features ficaram fora da zona de dor. [Gráfico da v2](metrics/results/v2-decoupled.svg)
 
-`schemas` e `tickets` ficaram com `D = 1,00`. O primeiro concentra os contratos HTTP e o segundo lê a base fixa de tickets. A leitura final desses componentes e a medição da `main` ficam para a versão final.
+Na [medição da main](metrics/results/main.csv), o coordenador `report_jobs` entrou com `I = 0,75` e `D = 0,25`. As quatro features e o adaptador continuam fora da zona de dor. `schemas` e `tickets` permanecem em `D = 1,00` pelas características estáveis dos tipos do contrato e da leitura da base fixa. [Gráfico da main](metrics/results/main.svg) · [ADR de leitura da métrica](docs/adr/0004-leitura-da-metrica.md)
 
 ## Tabela de capacidades
 
@@ -192,15 +193,51 @@ O gateway centraliza retry e fallback. Erros transitórios de servidor e `429` a
 | Feature | Resultado quando os dois modelos `large` falham |
 |---|---|
 | F1 — Classificação | `200` com categoria e prioridade geradas pelo `mini`. |
-| F2 — Sugestão | `200` com uma sugestão mais curta, editável pelo atendente. |
-| F3 — Relatório | `200` para períodos que cabem na espera síncrona, com os lotes afetados gerados pelo `mini`. A entrega assíncrona do mês completo pertence à tarefa 6. |
+| F2 — Sugestão | `200` com trechos de uma sugestão mais curta via SSE, editável pelo atendente. |
+| F3 — Relatório | `202` na aceitação, com os lotes afetados gerados pelo `mini`. Ao concluir, o status retorna `303` e o resultado retorna `200`. Se todos os destinos falharem, o status retorna `200` com `state: failed` e `reason`. |
 | F4 — Extração | `503` com `{"detail":"Capacidade de IA indisponível"}`. |
 
 A política e a comparação do simulador por feature estão no [ADR de fallback](docs/adr/0002-politica-de-fallback.md).
 
 ## Fluxos
 
-Os comandos da seção [Diagnóstico da v1](#diagnóstico-da-v1) exercitam os quatro fluxos síncronos atuais. Os modos da versão final e seus comandos serão documentados depois da refatoração.
+### F1 e F4 — Resposta completa
+
+As duas rotas retornam o JSON completo. Em caso de indisponibilidade da capacidade, o cliente recebe um erro HTTP explícito.
+
+```bash
+base=http://localhost:8000
+ticket='{"ticket_id":"TK-00042","text":"Meu pedido #481516 não chegou e já passou do prazo, urgente"}'
+
+curl -fsS "$base/tickets/classification" -H 'Content-Type: application/json' -d "$ticket"
+curl -fsS "$base/tickets/extraction" -H 'Content-Type: application/json' -d "$ticket"
+```
+
+### F2 — Streaming SSE
+
+```bash
+curl -fsSN "$base/tickets/reply-suggestion" -H 'Content-Type: application/json' -d "$ticket"
+```
+
+Cada mensagem `data` traz um `chunk` de texto. O evento `end` identifica o ticket ao final da sugestão. Se a geração for interrompida, o evento `error` traz `ticket_id` e `message`. Na medição com `curl -N`, o primeiro trecho chegou em 0,852 s, e a sugestão completa chegou em 18,032 s.
+
+### F3 — Aceitação assíncrona e consulta de status
+
+```bash
+report_headers=$(mktemp)
+curl -fsS "$base/reports/topics" -H 'Content-Type: application/json' \
+  -d '{"start":"2026-08-01","end":"2026-08-31"}' -D "$report_headers" -o /dev/null
+cat "$report_headers"
+status_path=$(awk 'tolower($1) == "location:" { gsub(/\r/, "", $2); print $2 }' "$report_headers")
+rm -- "$report_headers"
+
+curl -isS "$base$status_path"
+curl -fsSL "$base$status_path"
+```
+
+O POST devolve `202`, a URL de status em `Location` e `Retry-After: 2`. Consulte o status a cada dois segundos. A resposta `200` informa `pending`, `running` ou `failed`. Durante o processamento, `progress` mostra os tickets processados e o total. Uma falha tem `reason`. A conclusão retorna `303` para a URL do resultado, que `curl -L` segue. Um ID desconhecido retorna `404`. A URL de resultado de um trabalho conhecido sem resultado disponível retorna `409`.
+
+Na suíte pela borda, o mês foi aceito em 0,002 s e o relatório dos 5.000 tickets foi obtido em 40,112 s. O simulador registrou 34 chamadas `topics` bem-sucedidas. As decisões sobre execução e limites estão no [ADR de fluxos](docs/adr/0003-fluxos-de-execucao.md).
 
 ## Troca de modelo
 
@@ -238,3 +275,5 @@ O [plano de refatoração](docs/refactoring-plan.md) reúne o piloto, a revisão
 |---|---|---|
 | [0001 — Governança do gateway](docs/adr/0001-governanca-do-gateway.md) | solução | Usar chaves virtuais com gasto persistido e provisionamento automático. |
 | [0002 — Política de fallback](docs/adr/0002-politica-de-fallback.md) | solução | Priorizar equivalência entre provedores e permitir degradação de acordo com o risco da feature. |
+| [0003 — Fluxos de execução](docs/adr/0003-fluxos-de-execucao.md) | solução | Usar resposta síncrona, SSE ou consulta de status segundo as necessidades de quem consome cada feature. |
+| [0004 — Leitura da métrica](docs/adr/0004-leitura-da-metrica.md) | software | Manter a régua fixa e justificar as exceções de `schemas` e `tickets`. |

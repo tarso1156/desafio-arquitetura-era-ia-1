@@ -10,7 +10,7 @@ PRIORITIES = {"low", "medium", "high"}
 
 
 def classify(ticket: TicketInput, gateway: CompletionGateway) -> Classification:
-    text = gateway.complete("ticket-classification", f"TASK: classify\n{ticket.text}")
+    text = gateway.complete("ticket-classification", f"TASK: classify\n{ticket.text}", timeout=14)
     data = json.loads(text)
     if data.get("category") not in CATEGORIES or data.get("priority") not in PRIORITIES:
         raise HTTPException(status_code=502, detail="Classificação fora dos valores permitidos")
