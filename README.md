@@ -2,13 +2,13 @@
 
 ## Visão geral
 
-O helpdesk classifica tickets, sugere respostas, extrai dados de pedidos e gera relatórios de temas. Na v1, as quatro operações são síncronas e chamam os provedores diretamente. Uma falha da Anthropic interrompe a sugestão e o relatório, enquanto a classificação e a extração continuam pela OpenAI.
+O helpdesk classifica tickets, sugere respostas, extrai dados de pedidos e gera relatórios de temas. Na `v2-decoupled`, as quatro operações continuam síncronas e pedem capacidades lógicas ao LiteLLM Proxy. O gateway traduz cada chamada para o provedor mapeado e concentra as credenciais de inferência.
 
-A entrega está na etapa de diagnóstico da v1. Os requisitos e critérios de aceite estão no [enunciado original](enunciado/README.md).
+Cada capacidade conta com um destino `large` nesta versão. A indisponibilidade da Anthropic afeta sugestão e relatório. Classificação e extração usam a OpenAI. O [enunciado original](enunciado/README.md) descreve os requisitos das próximas etapas.
 
 ## Diagnóstico da v1
 
-O ambiente foi iniciado com `docker compose up -d --build --wait`. As requisições do helpdesk passaram pela borda em `localhost:8000`. As chamadas de inferência foram conferidas no simulador em `localhost:8090`.
+Para reproduzir os experimentos desta seção, use um checkout da tag `v1-coupled`. O ambiente foi iniciado com `docker compose up -d --build --wait`. As requisições do helpdesk passaram pela borda em `localhost:8000`. As chamadas de inferência foram conferidas no simulador em `localhost:8090`.
 
 ```bash
 base=http://localhost:8000
@@ -43,7 +43,7 @@ calls 4 | jq -c '.[]'
 
 ### A sugestão deixa o atendente esperando
 
-Na chamada de F2 acima, o primeiro byte chegou em **15,968437 s** e a resposta inteira terminou em **15,968464 s**, com `Content-Type: application/json`. O registro `8cfc0c7b1b1c` confirmou `stream: false` e 606 tokens gerados. A rota chama `suggestion.suggest`, que espera o texto completo retornado por `llm.call_anthropic` antes de construir o JSON. [Rota](app/helpdesk/main.py#L20-L22) · [Sugestão](app/helpdesk/suggestion.py#L5-L7) · [Cliente](app/helpdesk/llm.py#L20-L26)
+Na chamada de F2 acima, o primeiro byte chegou em **15,968437 s** e a resposta inteira terminou em **15,968464 s**, com `Content-Type: application/json`. O registro `8cfc0c7b1b1c` confirmou `stream: false` e 606 tokens gerados. Na v1, a rota em `app/helpdesk/main.py:20–22` chama `suggestion.suggest` em `suggestion.py:5–7`, que espera o texto completo retornado por `llm.call_anthropic` em `llm.py:20–26` antes de construir o JSON.
 
 ### A falha de um provider afeta duas features
 
@@ -59,7 +59,7 @@ curl -fsS -H 'Content-Type: application/json' \
   -d '{"provider":"anthropic","mode":"normal"}' "$admin/admin/failures"
 ```
 
-F2 e F3 devolveram `500 Internal Server Error` em **1,254 s** e **1,436 s**, respectivamente. O simulador registrou três tentativas de F2 (`dddd94fc7bdb`, `64a439f4b690`, `e49a57e0df93`) e três de F3 (`60046b6e2d41`, `81209b43ea97`, `e24df95f03af`), todas em `claude-fake-large`, com status `500` e sem tokens de saída. F1 e F4 continuaram retornando `200` em cerca de 1,081 s cada, com uma chamada à OpenAI por rota. F2 e F3 chamam a Anthropic diretamente, e o erro do SDK chega à rota após as tentativas padrão. [Sugestão](app/helpdesk/suggestion.py#L5-L7) · [Relatório](app/helpdesk/report.py#L13-L22) · [Cliente](app/helpdesk/llm.py#L8-L26)
+F2 e F3 devolveram `500 Internal Server Error` em **1,254 s** e **1,436 s**, respectivamente. O simulador registrou três tentativas de F2 (`dddd94fc7bdb`, `64a439f4b690`, `e49a57e0df93`) e três de F3 (`60046b6e2d41`, `81209b43ea97`, `e24df95f03af`), todas em `claude-fake-large`, com status `500` e sem tokens de saída. F1 e F4 continuaram retornando `200` em cerca de 1,081 s cada, com uma chamada à OpenAI por rota. Na v1, `suggestion.py:5–7` e `report.py:13–22` chamam a Anthropic via `llm.py:8–26`. O erro do SDK chega à rota após as tentativas padrão.
 
 ### O relatório mensal estoura o timeout e continua usando tokens
 
@@ -83,7 +83,7 @@ relatorio_calls
 
 A borda devolveu **`504 Gateway Time-out` em 30,034 s**. Imediatamente depois, `/admin/calls` mostrava 4 lotes iniciados, 3 concluídos e 1.083 tokens de saída. Vinte segundos depois, eram 6 iniciados, 5 concluídos e 1.777 tokens de saída. Por exemplo, o lote `f54288e42f8e` começou após o `504` e terminou com `200` e 357 tokens de saída. O cliente já tinha recebido o erro quando o servidor iniciou novas chamadas.
 
-O handler HTTP aguarda o relatório inteiro. O serviço divide os 5.000 tickets em 34 lotes de até 150 e faz uma chamada por lote, em sequência. O timeout de leitura da borda é de 30 segundos e a lógica da aplicação continua processando os lotes após a desconexão. [Rota](app/helpdesk/main.py#L30-L32) · [Loop de lotes](app/helpdesk/report.py#L11-L26) · [Tamanho do lote](app/helpdesk/config.py#L17-L18) · [Timeout da borda](edge/nginx.conf#L18-L22)
+Na v1, o handler em `app/helpdesk/main.py:30–32` aguarda o relatório inteiro. Em `report.py:11–26`, o serviço divide os 5.000 tickets em 34 lotes de até 150, tamanho definido em `config.py:17–18`, e faz uma chamada por lote em sequência. A borda encerra a espera após 30 segundos e a aplicação continua processando os lotes após a desconexão. [Timeout da borda](edge/nginx.conf#L18-L22)
 
 ### A troca de modelo exige reconstruir a aplicação
 
@@ -123,7 +123,7 @@ rm -rf -- "$teste"
 | Após reconstruir e recriar `app` | `200` em 0,399 s | `d24d8144b4c9`, `gpt-fake-mini` | `7a70ad2a4318` |
 | Após restaurar a imagem original | `200` em 1,100 s | `49cf8d0c312f`, `gpt-fake-large` | `7cc9b43fc037` |
 
-A reconstrução e a recriação para testar a cópia levaram **14 s**. As três chamadas retornaram `delivery` e `high`. O modelo físico é uma constante que a classificação lê de `config.py`, e o Dockerfile inclui esse módulo na imagem. O novo modelo apareceu no simulador somente após a nova imagem entrar em execução. [Constante](app/helpdesk/config.py#L9-L13) · [Classificação](app/helpdesk/classification.py#L10-L15) · [Dockerfile](app/Dockerfile#L4-L6)
+A reconstrução e a recriação para testar a cópia levaram **14 s**. As três chamadas retornaram `delivery` e `high`. Na v1, `classification.py:10–15` lê o modelo físico de `config.py:9–13`, e o Dockerfile inclui esse módulo na imagem. O novo modelo apareceu no simulador somente após a nova imagem entrar em execução. [Dockerfile](app/Dockerfile#L4-L6)
 
 ## Como rodar
 
@@ -145,17 +145,19 @@ A suíte usa a biblioteca padrão do Python. Ela compara o status HTTP e o JSON 
 
 ### Medir o acoplamento
 
-Para reproduzir a medição da v1, rode o script desta branch sobre um checkout da tag.
+Para reproduzir as medições, rode o script desta branch sobre um checkout de cada tag.
 
 ```bash
 metricas_venv=$(mktemp -d)
 python3 -m venv "$metricas_venv"
 "$metricas_venv/bin/python" -m pip install -r metrics/requirements.txt
 
-checkout_v1=$(mktemp -d)
-git worktree add --detach "$checkout_v1" v1-coupled
-"$metricas_venv/bin/python" metrics/measure.py "$checkout_v1/app/helpdesk" v1-coupled
-git worktree remove "$checkout_v1"
+for versao in v1-coupled v2-decoupled; do
+  checkout=$(mktemp -d)
+  git worktree add --detach "$checkout" "$versao"
+  "$metricas_venv/bin/python" metrics/measure.py "$checkout/app/helpdesk" "$versao"
+  git worktree remove "$checkout"
+done
 ```
 
 O script recebe o caminho de `app/helpdesk/` e o nome da medição. Ele grava o CSV e o gráfico SVG em `metrics/results/`. A análise é estática e roda sem subir o helpdesk.
@@ -170,11 +172,20 @@ A [medição da v1](metrics/results/v1-coupled.csv) encontrou nove componentes, 
 | `llm` | 4 | 1 | 0,20 | 0,80 | As quatro features dependem do cliente concreto que integra diretamente os provedores. |
 | `schemas` | 5 | 0 | 0,00 | 1,00 | Cinco módulos compartilham os tipos concretos de entrada e saída. |
 
-`schemas` merece uma leitura diferente de `config` e `llm`. O acoplamento ali vem dos contratos HTTP compartilhados. A decisão sobre exceções será registrada no ADR da métrica após a evolução desses contratos. As medições da `v2-decoupled` e da `main` estão pendentes.
+Na [medição da v2](metrics/results/v2-decoupled.csv), `config` e `llm` deram lugar à configuração do gateway, à porta `CompletionGateway` (`A = 1,00`, `D = 0,00`) e ao [cliente HTTP](app/helpdesk/gateway_client.py) (`Ca = 1`, `I = 0,50`). Somente `main` importa esse cliente. As quatro features ficaram fora da zona de dor. [Gráfico da v2](metrics/results/v2-decoupled.svg)
+
+`schemas` e `tickets` ficaram com `D = 1,00`. O primeiro concentra os contratos HTTP e o segundo lê a base fixa de tickets. A leitura final desses componentes e a medição da `main` ficam para a versão final.
 
 ## Tabela de capacidades
 
-O mapeamento das capacidades lógicas para os modelos físicos será definido na etapa do gateway.
+| Capacidade lógica | Feature | Modelo físico na v2 |
+|---|---|---|
+| `ticket-classification` | F1 — Classificação | OpenAI `gpt-fake-large` |
+| `reply-suggestion` | F2 — Sugestão | Anthropic `claude-fake-large` |
+| `topics-report` | F3 — Relatório | Anthropic `claude-fake-large` |
+| `order-extraction` | F4 — Extração | OpenAI `gpt-fake-large` |
+
+Os destinos, as tentativas e as regras de fallback serão completados na etapa de resiliência.
 
 ## Tabela de fallback
 
@@ -186,12 +197,16 @@ Os comandos da seção [Diagnóstico da v1](#diagnóstico-da-v1) exercitam os qu
 
 ## Troca de modelo
 
-Na v1, a troca exige alterar a constante da feature em [`app/helpdesk/config.py`](app/helpdesk/config.py) e reconstruir a aplicação. O [experimento da v1](#a-troca-de-modelo-exige-reconstruir-a-aplicação) registra o procedimento e o resultado. A troca por configuração do gateway será documentada quando estiver disponível.
+Na v2, edite `litellm_params.model` em [`gateway/config.yaml`](gateway/config.yaml) sob o `model_name` da capacidade. Para trocar de provedor, ajuste também `api_base` e a referência em `api_key`. Aplique a configuração reiniciando o serviço `gateway` e confira o modelo usado em `/admin/calls` após chamar a feature pela borda.
+
+```bash
+docker compose restart gateway
+```
 
 ## Roteiro de governança
 
-A demonstração de recusas por orçamento e limite de requisições depende da configuração do gateway e está pendente.
+Na v2, o gateway autentica a inferência com a chave local `HELPDESK_GATEWAY_KEY`. A demonstração de recusas por orçamento e limite de requisições fica para a etapa de governança.
 
 ## Mapa de decisões
 
-Os ADRs do projeto serão registrados em [`docs/adr/`](docs/adr/).
+O [plano de refatoração](docs/refactoring-plan.md) reúne o piloto, a revisão pela métrica e a validação da v2. Os ADRs do projeto serão registrados em [`docs/adr/`](docs/adr/).
