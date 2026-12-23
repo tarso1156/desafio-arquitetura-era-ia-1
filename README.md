@@ -2,9 +2,9 @@
 
 ## Visão geral
 
-O helpdesk classifica tickets, sugere respostas, extrai dados de pedidos e gera relatórios de temas. Na `v2-decoupled`, as quatro operações continuam síncronas e pedem capacidades lógicas ao LiteLLM Proxy. O gateway traduz cada chamada para o provedor mapeado e concentra as credenciais de inferência.
+O helpdesk classifica tickets, sugere respostas, extrai dados de pedidos e gera relatórios de temas. As quatro operações pedem capacidades lógicas ao LiteLLM Proxy. O gateway traduz as chamadas para os provedores, controla o uso por chave virtual e registra o gasto por token.
 
-Cada capacidade conta com um destino `large` nesta versão. A indisponibilidade da Anthropic afeta sugestão e relatório. Classificação e extração usam a OpenAI. O [enunciado original](enunciado/README.md) descreve os requisitos das próximas etapas.
+Quando um destino falha, o gateway tenta um modelo `large` equivalente no outro provedor. Se os dois falharem, classificação, sugestão e relatório podem usar um `mini`. A extração devolve `503` para evitar que um número de pedido incorreto acione uma troca automática.
 
 ## Diagnóstico da v1
 
@@ -135,7 +135,7 @@ docker compose up -d --build --wait
 curl -fsS http://localhost:8000/health
 ```
 
-Os comandos do diagnóstico usam `curl` e `jq`. Com o Compose em execução e o simulador em modo normal, rode a suíte de caracterização da v1 com Python 3, na raiz do repositório.
+O Compose inicia o gateway e o PostgreSQL e provisiona a chave virtual antes de subir a aplicação. Os comandos do diagnóstico usam `curl` e `jq`. Com o Compose em execução e o simulador em modo normal, rode a suíte de caracterização da v1 com Python 3, na raiz do repositório.
 
 ```bash
 python3 -m unittest discover -s tests/characterization -v
@@ -178,18 +178,25 @@ Na [medição da v2](metrics/results/v2-decoupled.csv), `config` e `llm` deram l
 
 ## Tabela de capacidades
 
-| Capacidade lógica | Feature | Modelo físico na v2 |
-|---|---|---|
-| `ticket-classification` | F1 — Classificação | OpenAI `gpt-fake-large` |
-| `reply-suggestion` | F2 — Sugestão | Anthropic `claude-fake-large` |
-| `topics-report` | F3 — Relatório | Anthropic `claude-fake-large` |
-| `order-extraction` | F4 — Extração | OpenAI `gpt-fake-large` |
+| Capacidade lógica | Feature | Primário | Fallback técnico | Último recurso | Máximo de tentativas por destino |
+|---|---|---|---|---|---|
+| `ticket-classification` | F1 — Classificação | OpenAI `gpt-fake-large` | Anthropic `claude-fake-large` | OpenAI `gpt-fake-mini` | 2 / 2 / 2 |
+| `reply-suggestion` | F2 — Sugestão | Anthropic `claude-fake-large` | OpenAI `gpt-fake-large` | OpenAI `gpt-fake-mini` | 2 / 2 / 2 |
+| `topics-report` | F3 — Relatório | Anthropic `claude-fake-large` | OpenAI `gpt-fake-large` | OpenAI `gpt-fake-mini` | 2 / 2 / 2 |
+| `order-extraction` | F4 — Extração | OpenAI `gpt-fake-large` | Anthropic `claude-fake-large` | Erro explícito | 2 / 2 / — |
 
-Os destinos, as tentativas e as regras de fallback serão completados na etapa de resiliência.
+O gateway centraliza retry e fallback. Erros transitórios de servidor e `429` admitem uma repetição com backoff mínimo de 1 s por destino. Após um timeout, o roteador avança para o próximo destino. A configuração dos timeouts por capacidade está em [`gateway/config.yaml`](gateway/config.yaml).
 
 ## Tabela de fallback
 
-A política para quando os dois modelos `large` estiverem indisponíveis será definida por feature.
+| Feature | Resultado quando os dois modelos `large` falham |
+|---|---|
+| F1 — Classificação | `200` com categoria e prioridade geradas pelo `mini`. |
+| F2 — Sugestão | `200` com uma sugestão mais curta, editável pelo atendente. |
+| F3 — Relatório | `200` para períodos que cabem na espera síncrona, com os lotes afetados gerados pelo `mini`. A entrega assíncrona do mês completo pertence à tarefa 6. |
+| F4 — Extração | `503` com `{"detail":"Capacidade de IA indisponível"}`. |
+
+A política e a comparação do simulador por feature estão no [ADR de fallback](docs/adr/0002-politica-de-fallback.md).
 
 ## Fluxos
 
@@ -197,16 +204,37 @@ Os comandos da seção [Diagnóstico da v1](#diagnóstico-da-v1) exercitam os qu
 
 ## Troca de modelo
 
-Na v2, edite `litellm_params.model` em [`gateway/config.yaml`](gateway/config.yaml) sob o `model_name` da capacidade. Para trocar de provedor, ajuste também `api_base` e a referência em `api_key`. Aplique a configuração reiniciando o serviço `gateway` e confira o modelo usado em `/admin/calls` após chamar a feature pela borda.
+Em [`gateway/config.yaml`](gateway/config.yaml), localize a entrada de `ticket-classification` em `model_list`. Dentro de `litellm_params`, troque `<<: *openai-large` por `<<: *openai-mini`. O perfil seleciona o modelo, a credencial do provedor e o preço. O comando abaixo reinicia apenas o gateway, espera a saúde do serviço e compara a identidade e o horário de início do contêiner da aplicação.
 
 ```bash
+app_antes=$(docker inspect --format '{{.Id}} {{.State.StartedAt}}' "$(docker compose ps -q app)")
 docker compose restart gateway
+docker compose up -d --no-deps --wait gateway
+
+curl -fsS http://localhost:8000/tickets/classification \
+  -H 'Content-Type: application/json' \
+  -d '{"ticket_id":"TK-00042","text":"Meu pedido #481516 não chegou e já passou do prazo, urgente"}'
+curl -fsS 'http://localhost:8090/admin/calls?last=1' | jq '.[0] | {task, model, status}'
+test "$app_antes" = "$(docker inspect --format '{{.Id}} {{.State.StartedAt}}' "$(docker compose ps -q app)")"
 ```
+
+O registro da classificação deve mostrar `gpt-fake-mini`. Para restaurar o primário, volte para `<<: *openai-large` e execute `docker compose restart gateway` de novo.
 
 ## Roteiro de governança
 
-Na v2, o gateway autentica a inferência com a chave local `HELPDESK_GATEWAY_KEY`. A demonstração de recusas por orçamento e limite de requisições fica para a etapa de governança.
+A chave virtual `HELPDESK_GATEWAY_KEY` usa orçamento de US$ 50 em 30 dias e limite de 120 requisições por minuto. Execute o comando abaixo no ambiente local com o simulador em modo normal e sem chamadas concorrentes.
+
+```bash
+docker compose exec -T gateway python /app/helpdesk-gateway/keys.py demo
+```
+
+O roteiro usa chaves temporárias. A primeira tem orçamento de US$ 0,0002. Na validação, duas inferências acumularam US$ 0,00031500 e o gateway recusou a seguinte com `429`. A segunda chave tem limite de uma requisição por minuto. A primeira inferência retornou `200` e a seguinte recebeu `429`. Para cada recusa o roteiro verifica que a contagem e o registro mais recente em `/admin/calls` continuam iguais. [ADR de governança](docs/adr/0001-governanca-do-gateway.md)
 
 ## Mapa de decisões
 
-O [plano de refatoração](docs/refactoring-plan.md) reúne o piloto, a revisão pela métrica e a validação da v2. Os ADRs do projeto serão registrados em [`docs/adr/`](docs/adr/).
+O [plano de refatoração](docs/refactoring-plan.md) reúne o piloto, a revisão pela métrica e a validação da v2.
+
+| ADR | Nível | Decisão |
+|---|---|---|
+| [0001 — Governança do gateway](docs/adr/0001-governanca-do-gateway.md) | solução | Usar chaves virtuais com gasto persistido e provisionamento automático. |
+| [0002 — Política de fallback](docs/adr/0002-politica-de-fallback.md) | solução | Priorizar equivalência entre provedores e permitir degradação de acordo com o risco da feature. |

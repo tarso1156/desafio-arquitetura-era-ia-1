@@ -1,4 +1,6 @@
-x-gateway-key: &gateway-key ${HELPDESK_GATEWAY_KEY:-sk-helpdesk-local-v2}
+x-gateway-image: &gateway-image ghcr.io/berriai/litellm:v1.102.1
+x-gateway-key: &gateway-key ${HELPDESK_GATEWAY_KEY:-sk-helpdesk-app-local-inference}
+x-gateway-admin-key: &gateway-admin-key ${HELPDESK_GATEWAY_ADMIN_KEY:-sk-helpdesk-proxy-admin-local}
 
 services:
   provider-fake:
@@ -10,15 +12,16 @@ services:
       - "8090:8090"
 
   gateway:
-    image: ghcr.io/berriai/litellm:v1.102.1
-    command: ["--config", "/app/gateway.yaml", "--port", "4000"]
+    image: *gateway-image
+    command: ["--config", "/app/helpdesk-gateway/config.yaml", "--port", "4000"]
     environment:
       FAKE_OPENAI_KEY: ${FAKE_OPENAI_KEY}
       FAKE_ANTHROPIC_KEY: ${FAKE_ANTHROPIC_KEY}
-      LITELLM_MASTER_KEY: *gateway-key
+      LITELLM_MASTER_KEY: *gateway-admin-key
+      DATABASE_URL: postgresql://helpdesk:${HELPDESK_GATEWAY_DB_PASSWORD:-helpdesk-local-db}@gateway-db:5432/litellm
       LITELLM_LOCAL_MODEL_COST_MAP: "True"
     volumes:
-      - ./gateway/config.yaml:/app/gateway.yaml:ro
+      - ./gateway:/app/helpdesk-gateway:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/readiness', timeout=2)"]
       interval: 3s
@@ -26,6 +29,35 @@ services:
       retries: 30
     depends_on:
       provider-fake:
+        condition: service_healthy
+      gateway-db:
+        condition: service_healthy
+
+  gateway-db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: helpdesk
+      POSTGRES_DB: litellm
+      POSTGRES_PASSWORD: ${HELPDESK_GATEWAY_DB_PASSWORD:-helpdesk-local-db}
+    volumes:
+      - gateway-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "helpdesk", "-d", "litellm"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  gateway-init:
+    image: *gateway-image
+    entrypoint: ["python", "/app/helpdesk-gateway/keys.py", "bootstrap"]
+    environment:
+      GATEWAY_URL: http://gateway:4000
+      HELPDESK_GATEWAY_KEY: *gateway-key
+      LITELLM_MASTER_KEY: *gateway-admin-key
+    volumes:
+      - ./gateway:/app/helpdesk-gateway:ro
+    depends_on:
+      gateway:
         condition: service_healthy
 
   edge:
@@ -53,3 +85,8 @@ services:
     depends_on:
       gateway:
         condition: service_healthy
+      gateway-init:
+        condition: service_completed_successfully
+
+volumes:
+  gateway-db:
