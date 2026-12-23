@@ -277,3 +277,6 @@ O [plano de refatoração](docs/refactoring-plan.md) reúne o piloto, a revisão
 | [0002 — Política de fallback](docs/adr/0002-politica-de-fallback.md) | solução | Priorizar equivalência entre provedores e permitir degradação de acordo com o risco da feature. |
 | [0003 — Fluxos de execução](docs/adr/0003-fluxos-de-execucao.md) | solução | Usar resposta síncrona, SSE ou consulta de status segundo as necessidades de quem consome cada feature. |
 | [0004 — Leitura da métrica](docs/adr/0004-leitura-da-metrica.md) | software | Manter a régua fixa e justificar as exceções de `schemas` e `tickets`. |
+| [0005 — Posição do gateway](docs/adr/0005-posicao-do-gateway.md) | solução | Operar o LiteLLM Proxy entre a aplicação e os provedores no Compose. |
+| [0006 — Capacidades lógicas](docs/adr/0006-capacidades-logicas.md) | solução | Mapear cada capacidade do helpdesk para seus destinos físicos no gateway. |
+| [0007 — Orçamento do helpdesk](docs/adr/0007-orcamento-do-helpdesk.md) | corporativa | Atribuir à integração de IA do helpdesk uma cota de US$ 50 por 30 dias. |

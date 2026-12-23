@@ -14,7 +14,7 @@ O LiteLLM precisa identificar quem chama os modelos, contabilizar o custo do sim
 
 ## Decisão
 
-O LiteLLM autentica a chave virtual da aplicação com permissão de inferência para as quatro capacidades. A chave tem orçamento de US$ 50 por 30 dias e limite de 120 requisições por minuto. O gateway usa os preços por token documentados pelo simulador em [`gateway/config.yaml`](../../gateway/config.yaml). A chave administrativa, o acesso ao banco e as credenciais de inferência dos provedores ficam fora da aplicação.
+O LiteLLM autentica a chave virtual da aplicação com permissão de inferência para as quatro capacidades. A chave aplica a [cota corporativa de US$ 50 por 30 dias](0007-orcamento-do-helpdesk.md) e limita o uso a 120 requisições por minuto. O gateway usa os preços por token documentados pelo simulador em [`gateway/config.yaml`](../../gateway/config.yaml). A chave administrativa, o acesso ao banco e as credenciais de inferência dos provedores ficam fora da aplicação.
 
 - `gateway-db` guarda chaves e gasto em PostgreSQL, com volume local. Essa persistência permite reiniciar o gateway para trocar modelos enquanto a aplicação continua usando a mesma chave.
 - `gateway-init` provisiona a chave antes de a aplicação subir. O serviço de execução única espera o gateway saudável, consulta a chave pelo identificador e cria a entrada quando necessário. Usa a API de administração, sem acoplar a inicialização ao esquema do banco.
