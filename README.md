@@ -141,11 +141,36 @@ Os comandos do diagnóstico usam `curl` e `jq`. Com o Compose em execução e o 
 python3 -m unittest discover -s tests/characterization -v
 ```
 
-A suíte usa a biblioteca padrão do Python. Ela compara o status HTTP e o JSON completo de oito respostas pela borda em `localhost:8000`, com um caso de sucesso e um erro de entrada por feature. O comando do script de métricas será incluído na etapa de medição.
+A suíte usa a biblioteca padrão do Python. Ela compara o status HTTP e o JSON completo de oito respostas pela borda em `localhost:8000`, com um caso de sucesso e um erro de entrada por feature.
+
+### Medir o acoplamento
+
+Para reproduzir a medição da v1, rode o script desta branch sobre um checkout da tag.
+
+```bash
+metricas_venv=$(mktemp -d)
+python3 -m venv "$metricas_venv"
+"$metricas_venv/bin/python" -m pip install -r metrics/requirements.txt
+
+checkout_v1=$(mktemp -d)
+git worktree add --detach "$checkout_v1" v1-coupled
+"$metricas_venv/bin/python" metrics/measure.py "$checkout_v1/app/helpdesk" v1-coupled
+git worktree remove "$checkout_v1"
+```
+
+O script recebe o caminho de `app/helpdesk/` e o nome da medição. Ele grava o CSV e o gráfico SVG em `metrics/results/`. A análise é estática e roda sem subir o helpdesk.
 
 ## Métrica
 
-As medições de acoplamento de `v1-coupled`, `v2-decoupled` e `main` estão pendentes.
+A [medição da v1](metrics/results/v1-coupled.csv) encontrou nove componentes, todos com abstração `A = 0,00`. No [gráfico A × I](metrics/results/v1-coupled.svg), os três módulos na zona de dor têm causas diferentes.
+
+| Componente | Ca | Ce | I | D | Leitura |
+|---|---:|---:|---:|---:|---|
+| `config` | 6 | 0 | 0,00 | 1,00 | Seis módulos dependem da configuração que reúne modelos físicos, credenciais e parâmetros do relatório. |
+| `llm` | 4 | 1 | 0,20 | 0,80 | As quatro features dependem do cliente concreto que integra diretamente os provedores. |
+| `schemas` | 5 | 0 | 0,00 | 1,00 | Cinco módulos compartilham os tipos concretos de entrada e saída. |
+
+`schemas` merece uma leitura diferente de `config` e `llm`. O acoplamento ali vem dos contratos HTTP compartilhados. A decisão sobre exceções será registrada no ADR da métrica após a evolução desses contratos. As medições da `v2-decoupled` e da `main` estão pendentes.
 
 ## Tabela de capacidades
 
