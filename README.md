@@ -143,6 +143,32 @@ python3 -m unittest discover -s tests/characterization -v
 
 A suíte usa a biblioteca padrão do Python. Ela compara as respostas pela borda em `localhost:8000`, incluindo os erros de entrada, o texto integral reconstruído do SSE e o JSON final do relatório. Também exercita o mês de 5.000 tickets e os cenários de indisponibilidade e interrupção do stream. As tags `v1-coupled` e `v2-decoupled` preservam a suíte original de oito casos.
 
+### Falha de DNS durante o build
+
+Se a subida falhar durante o `pip install` com `Temporary failure in name resolution`, o build do Docker não conseguiu resolver o endereço do índice de pacotes. Na validação em um clone limpo, isso ocorreu ao instalar `fastapi` na imagem de `provider-fake`.
+
+Para contornar essa falha, crie um `compose.override.yaml` local ao lado de `compose.yaml`. Se já houver um override, acrescente `build.network: host` aos dois serviços abaixo.
+
+```yaml
+services:
+  provider-fake:
+    build:
+      network: host
+
+  app:
+    build:
+      network: host
+```
+
+O override usa a rede do host somente durante o build dessas duas imagens. Com o `.env` preparado como acima, repita a subida e confira a saúde da aplicação.
+
+```bash
+docker compose -f compose.yaml -f compose.override.yaml up -d --build --wait
+curl -fsS http://localhost:8000/health
+```
+
+Com esse contorno, `/health` respondeu HTTP `200` com `{"status":"ok"}` logo após a subida.
+
 ### Medir o acoplamento
 
 Para reproduzir as medições, rode o script desta branch sobre um checkout de cada tag e sobre a versão atual da aplicação.
